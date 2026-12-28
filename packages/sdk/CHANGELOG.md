@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.3](https://github.com/sejori/actualised-ai/compare/sdk-v0.1.2...sdk-v0.1.3) (2026-12-28)
+
+
+### Features
+
+* **messaging:** add pluggable queue-based agent messaging, org-chart context, and cost tracking ([#39](https://github.com/sejori/actualised-ai/issues/39)) ([26d6e09](https://github.com/sejori/actualised-ai/commit/26d6e09045346539ef85dadee459f82cd52219f8))
+
+
+### Bug Fixes
+
+* **security:** remove hardcoded fallback Doubleword API key from SDK examples ([be3234d](https://github.com/sejori/actualised-ai/commit/be3234dba8f0cd6743fbea78aa3c7072e13a7aed))
+
 ## [0.1.2](https://github.com/sejori/actualised-ai/compare/sdk-v0.1.1...sdk-v0.1.2) (2026-10-25)
 
 
