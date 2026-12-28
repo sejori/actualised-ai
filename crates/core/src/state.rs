@@ -10,6 +10,10 @@ pub struct AgentTelemetry {
     pub total_tokens: usize,
     pub turns_taken: usize,
     pub projects_completed: usize,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub last_active_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -92,6 +96,8 @@ pub struct CompanySnapshot {
     pub issues: Vec<Issue>,
     #[serde(default)]
     pub batch_jobs: Vec<crate::batch::BatchJobRecord>,
+    #[serde(default)]
+    pub messages: Vec<crate::messaging::AgentMessage>,
     pub repository: Option<RepositoryConfig>,
     pub settings: Option<serde_json::Value>,
 }
@@ -108,6 +114,7 @@ pub struct CompanyState {
     pub tools: Vec<Tool>,
     pub issues: Vec<Issue>,
     pub batch_jobs: Vec<crate::batch::BatchJobRecord>,
+    pub messages: Vec<crate::messaging::AgentMessage>,
     pub repository: Option<RepositoryConfig>,
     pub company_name: Option<String>,
     pub company_id: Option<String>,
@@ -161,6 +168,7 @@ impl CompanyState {
             tools: self.tools.clone(),
             issues: self.issues.clone(),
             batch_jobs: self.batch_jobs.clone(),
+            messages: self.messages.clone(),
             repository: self.repository.clone(),
             settings: self.settings.clone(),
         }
@@ -178,6 +186,7 @@ impl CompanyState {
             tools: snapshot.tools,
             issues: snapshot.issues,
             batch_jobs: snapshot.batch_jobs,
+            messages: snapshot.messages,
             repository,
             company_name: snapshot.company_name,
             company_id: snapshot.company_id,
@@ -235,6 +244,7 @@ impl CompanyState {
             tools: Vec::new(),
             issues: Vec::new(),
             batch_jobs: Vec::new(),
+            messages: Vec::new(),
             repository: None,
             company_name: None,
             company_id: target_company.map(|c| c.trim_start_matches("company:").to_string()),
@@ -254,6 +264,7 @@ impl CompanyState {
             tools: Vec::new(),
             issues: Vec::new(),
             batch_jobs: Vec::new(),
+            messages: Vec::new(),
             repository: None,
             company_name: None,
             company_id: target_company.map(|c| c.trim_start_matches("company:").to_string()),
@@ -316,6 +327,7 @@ impl CompanyState {
         self.tools.clear();
         self.issues.clear();
         self.batch_jobs.clear();
+        self.messages.clear();
         self.company_name = None;
         self.company_id = None;
         self.settings = None;
@@ -459,6 +471,41 @@ impl CompanyState {
             self.batch_jobs[pos] = job;
         } else {
             self.batch_jobs.push(job);
+        }
+        self.persist()
+    }
+
+    // --- Messages (Persisted Queue & Observability) ---
+
+    pub async fn add_message(&mut self, mut message: crate::messaging::AgentMessage) -> Result<(), String> {
+        message.company_id = self.company_id.clone();
+        if let Some(pos) = self.messages.iter().position(|m| m.id == message.id) {
+            self.messages[pos] = message;
+        } else {
+            self.messages.push(message);
+        }
+        self.persist()
+    }
+
+    pub async fn update_message_status(
+        &mut self,
+        id: &str,
+        status: crate::messaging::MessageStatus,
+        timestamp: i64,
+    ) -> Result<(), String> {
+        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) {
+            msg.apply_status(status, timestamp);
+        }
+        self.persist()
+    }
+
+    pub async fn attach_message_usage(
+        &mut self,
+        id: &str,
+        usage: crate::messaging::TurnCostRecord,
+    ) -> Result<(), String> {
+        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) {
+            msg.usage = Some(usage);
         }
         self.persist()
     }

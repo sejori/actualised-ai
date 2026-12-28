@@ -30,6 +30,9 @@ export declare class Company {
   getAgentMemoryTree(agentId: string): Promise<string>;
   getAgentContext(agentId: string): Promise<string>;
   queueMessage(agentId: string, message: string): Promise<void>;
+  sendAgentMessage(fromAgentId: string, toAgentId: string, message: string, channel?: string | null, threadId?: string | null): Promise<string>;
+  getMessages(filterJson?: string | null): Promise<string>;
+  getCostSummary(): Promise<string>;
   registerToolDispatcher(dispatcher: (callId: string, agentId: string, toolName: string, argsJson: string) => void): void;
   completeToolCall(callId: string, result: string, error?: string | null): void;
   registerToolExecutor(executor: (agentId: string, toolName: string, argsJson: string) => string): void;

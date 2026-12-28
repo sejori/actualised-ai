@@ -233,4 +233,50 @@ impl OrchestratorWasm {
         self.inner.queue_message(&agent_id, message).await.map_err(|e| JsValue::from_str(&e))?;
         Ok(())
     }
+
+    #[wasm_bindgen]
+    pub async fn post_agent_message(
+        &mut self,
+        from_agent_id: String,
+        to_agent_id: String,
+        message: String,
+        channel: Option<String>,
+        thread_id: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let enqueued = self
+            .inner
+            .send_agent_message(&from_agent_id, &to_agent_id, message, channel, thread_id)
+            .await
+            .map_err(|e| JsValue::from_str(&e))?;
+        serde_wasm_bindgen::to_value(&enqueued)
+            .map_err(|e| JsValue::from_str(&format!("Serialization error: {}", e)))
+    }
+
+    #[wasm_bindgen]
+    pub async fn get_messages(&self, filter_json: JsValue) -> Result<JsValue, JsValue> {
+        let filter: actualised_core::messaging::MessageFilter = if filter_json.is_null() || filter_json.is_undefined() {
+            actualised_core::messaging::MessageFilter::default()
+        } else {
+            serde_wasm_bindgen::from_value(filter_json)
+                .map_err(|e| JsValue::from_str(&format!("Invalid MessageFilter: {}", e)))?
+        };
+        let messages = self
+            .inner
+            .get_messages(filter)
+            .await
+            .map_err(|e| JsValue::from_str(&e))?;
+        serde_wasm_bindgen::to_value(&messages)
+            .map_err(|e| JsValue::from_str(&format!("Serialization error: {}", e)))
+    }
+
+    #[wasm_bindgen]
+    pub async fn get_cost_summary(&self) -> Result<JsValue, JsValue> {
+        let summary = self
+            .inner
+            .get_cost_summary()
+            .await
+            .map_err(|e| JsValue::from_str(&e))?;
+        serde_wasm_bindgen::to_value(&summary)
+            .map_err(|e| JsValue::from_str(&format!("Serialization error: {}", e)))
+    }
 }

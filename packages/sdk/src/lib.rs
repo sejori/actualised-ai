@@ -383,6 +383,48 @@ impl Company {
     }
 
     #[napi]
+    pub async fn send_agent_message(
+        &self,
+        from_agent_id: String,
+        to_agent_id: String,
+        message: String,
+        channel: Option<String>,
+        thread_id: Option<String>,
+    ) -> napi::Result<String> {
+        let enqueued = self.orchestrator.lock().await
+            .send_agent_message(&from_agent_id, &to_agent_id, message, channel, thread_id)
+            .await
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&enqueued)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub async fn get_messages(&self, filter_json: Option<String>) -> napi::Result<String> {
+        let filter: actualised_core::messaging::MessageFilter = match filter_json {
+            Some(ref raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
+                .map_err(|e| napi::Error::from_reason(e.to_string()))?,
+            _ => actualised_core::messaging::MessageFilter::default(),
+        };
+        let messages = self.orchestrator.lock().await
+            .get_messages(filter)
+            .await
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&messages)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub async fn get_cost_summary(&self) -> napi::Result<String> {
+        let summary = self.orchestrator.lock().await
+            .get_cost_summary()
+            .await
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&summary)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
     pub async fn start(&self) -> napi::Result<()> {
         let mut orchestrator = self.orchestrator.lock().await;
         if let Some(ref executor) = self.tool_executor {
