@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "actualised-ai-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "COMPANY_TEAM",
+        "class_name": "CompanyDurableObject"
+      },
+      {
+        "name": "COMPANY_REGISTRY",
+        "class_name": "CompanyRegistryDurableObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "CompanyDurableObject",
+        "CompanyRegistryDurableObject"
+      ]
+    }
+  ],
+  "vars": {
+    "CYCLE_INTERVAL_MS": "5000"
+  }
+}
