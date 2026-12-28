@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.4](https://github.com/sejori/actualised-ai/compare/actualised-core-v0.1.3...actualised-core-v0.1.4) (2026-12-28)
+
+
+### Features
+
+* **messaging:** add pluggable queue-based agent messaging, org-chart context, and cost tracking ([#39](https://github.com/sejori/actualised-ai/issues/39)) ([26d6e09](https://github.com/sejori/actualised-ai/commit/26d6e09045346539ef85dadee459f82cd52219f8))
+* **runtime:** remove SurrealDB, add browser localStorage snapshots and workerd Durable Objects ([#40](https://github.com/sejori/actualised-ai/issues/40)) ([3d04575](https://github.com/sejori/actualised-ai/commit/3d04575ef2bf779f191d7985ddce7898654c1e9c))
+
 ## [0.1.3](https://github.com/sejori/actualised-ai/compare/actualised-core-v0.1.2...actualised-core-v0.1.3) (2026-10-30)
 
 
