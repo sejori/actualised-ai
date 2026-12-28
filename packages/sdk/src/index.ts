@@ -31,6 +31,70 @@ export interface Project {
   description: string;
 }
 
+export interface TurnCostRecord {
+  provider: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+  duration_ms: number;
+}
+
+export interface AgentMessage {
+  id: string;
+  company_id?: string | null;
+  from_agent_id: string;
+  to_agent_id: string;
+  channel: string;
+  thread_id?: string | null;
+  content: string;
+  status: 'queued' | 'dispatched' | 'delivered' | 'completed' | 'failed';
+  created_at: number;
+  dispatched_at?: number | null;
+  started_at?: number | null;
+  completed_at?: number | null;
+  metadata?: Record<string, unknown> | null;
+  usage?: TurnCostRecord | null;
+}
+
+export interface MessageFilter {
+  agent_id?: string;
+  from_agent_id?: string;
+  to_agent_id?: string;
+  channel?: string;
+  thread_id?: string;
+  status?: string;
+  limit?: number;
+}
+
+export interface AgentCostBreakdown {
+  agent_id: string;
+  agent_name: string;
+  role: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  turns_taken: number;
+  estimated_cost_usd: number;
+  last_active_at?: number | null;
+}
+
+export interface CostSummary {
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  total_turns: number;
+  total_estimated_cost_usd: number;
+  total_messages: number;
+  queued_messages: number;
+  dispatched_messages: number;
+  delivered_messages: number;
+  completed_messages: number;
+  failed_messages: number;
+  by_agent: AgentCostBreakdown[];
+}
+
 /**
  * A wrapper to interact with the underlying Rust napi bindings.
  * This class serves as the shared API surface for both in-browser and server execution.
@@ -170,6 +234,31 @@ export class ActualisedClient {
 
   async queueMessage(agentId: string, message: string): Promise<void> {
     await this.company.queueMessage(agentId, message);
+  }
+
+  async sendAgentMessage(
+    fromAgentId: string,
+    toAgentId: string,
+    message: string,
+    options?: { channel?: string; threadId?: string }
+  ): Promise<AgentMessage> {
+    const raw = await this.company.sendAgentMessage(
+      fromAgentId,
+      toAgentId,
+      message,
+      options?.channel ?? null,
+      options?.threadId ?? null
+    );
+    return JSON.parse(raw);
+  }
+
+  async getMessages(filter?: MessageFilter): Promise<AgentMessage[]> {
+    const raw = await this.company.getMessages(filter ? JSON.stringify(filter) : null);
+    return JSON.parse(raw);
+  }
+
+  async getCostSummary(): Promise<CostSummary> {
+    return JSON.parse(await this.company.getCostSummary());
   }
 
   registerToolExecutor(

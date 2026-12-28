@@ -1,6 +1,11 @@
 use crate::state::{CompanyState, Project};
 use crate::inference::{build_engine, InferenceConfig, InferenceEngine, InferenceResult, ToolCall};
 use crate::memory::MemoryManager;
+use crate::messaging::{
+    build_org_chart_context, estimate_cost_usd, normalize_agent_id, AgentCostBreakdown,
+    AgentMessage, CostSummary, DefaultMessageCoordinator, InMemoryMessageBus, MessageBus,
+    MessageCoordinator, MessageFilter, MessageStatus, TurnCostRecord,
+};
 use crate::queue::{InferenceQueue, InferenceRequest, RateLimitConfig};
 use crate::vcs::WorkspaceProvider;
 use async_trait::async_trait;
@@ -18,6 +23,25 @@ const DEFAULT_USER_PROMPT: &str = "What actions will you take on your assigned t
 /// How many past turns to keep per agent so the context view doesn't grow unbounded.
 const MAX_HISTORY_TURNS: usize = 40;
 
+fn send_message_tool() -> crate::inference::Tool {
+    use serde_json::json;
+    crate::inference::Tool {
+        name: "send_message".to_string(),
+        description: "Send a message, question, status update, or task handoff to ANY other agent in the company (or 'broadcast' to message all colleagues). Messages are queued on the company message bus and dispatched by the coordinator.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "agent_id": { "type": "string", "description": "Target colleague's agent_id from the Company Organization directory, or 'broadcast'." },
+                "message": { "type": "string", "description": "Message body, question, or task handoff." },
+                "thread_id": { "type": "string", "description": "Optional thread ID to group related back-and-forth messages." },
+                "channel": { "type": "string", "description": "Optional channel name (defaults to 'default')." }
+            },
+            "required": ["agent_id", "message"]
+        }),
+        company_id: None,
+    }
+}
+
 fn root_admin_tools() -> Vec<crate::inference::Tool> {
     use serde_json::json;
     [
@@ -25,7 +49,7 @@ fn root_admin_tools() -> Vec<crate::inference::Tool> {
         ("read_agent_memory", "Read a memory file belonging to any agent. WARNING: Re-reading the exact same memory file without an intervening action is disallowed.", json!({ "type": "object", "properties": { "agent_id": { "type": "string" }, "file_name": { "type": "string" } }, "required": ["agent_id", "file_name"] })),
         ("read_shared_file", "Read a company shared file. WARNING: Re-reading the exact same path without an intervening action is disallowed.", json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] })),
         ("write_shared_file", "Create or update a company shared file.", json!({ "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] })),
-        ("send_message", "Send a message, assign a task, or hand off work to another agent in the company. This will wake them up to process your request.", json!({ "type": "object", "properties": { "agent_id": { "type": "string" }, "message": { "type": "string" } }, "required": ["agent_id", "message"] })),
+        ("send_message", "Send a message, question, status update, or task handoff to ANY other agent in the company (or 'broadcast' to message all colleagues). Messages are queued on the company message bus and dispatched by the coordinator.", json!({ "type": "object", "properties": { "agent_id": { "type": "string" }, "message": { "type": "string" }, "thread_id": { "type": "string" }, "channel": { "type": "string" } }, "required": ["agent_id", "message"] })),
         ("start_company", "Enable continuous server-side company execution.", json!({ "type": "object", "properties": {} })),
         ("stop_company", "Pause continuous server-side company execution after this cycle.", json!({ "type": "object", "properties": {} })),
         ("update_inference_settings", "Update the inference provider and model. Existing credentials are preserved.", json!({ "type": "object", "properties": { "provider": { "type": "string", "enum": ["gemini", "openai", "anthropic", "doubleword"] }, "model": { "type": "string" }, "service_tier": { "type": "string" }, "base_url": { "type": "string" } }, "required": ["provider", "model"] })),
@@ -91,6 +115,9 @@ pub struct Orchestrator {
     pub tool_executor: Option<Arc<dyn ToolExecutor>>,
     pub inspection_trackers: HashMap<String, AgentInspectionTracker>,
     pub workspace: Option<Arc<dyn WorkspaceProvider>>,
+    pub message_bus: Arc<dyn MessageBus>,
+    pub coordinator: Arc<dyn MessageCoordinator>,
+    active_message_ids: HashMap<String, Vec<String>>,
 }
 
 impl Orchestrator {
@@ -105,6 +132,7 @@ impl Orchestrator {
             temperature: settings.and_then(|value| value.get("temperature")).and_then(|value| value.as_f64()).map(|f| f as f32),
             telegram_bot_token: None,
         });
+        let initial_bus = Arc::new(InMemoryMessageBus::from_messages(state.messages.clone()));
 
         Self {
             state,
@@ -116,6 +144,9 @@ impl Orchestrator {
             tool_executor: None,
             inspection_trackers: HashMap::new(),
             workspace: None,
+            message_bus: initial_bus,
+            coordinator: Arc::new(DefaultMessageCoordinator::new()),
+            active_message_ids: HashMap::new(),
         }
     }
 
@@ -145,6 +176,30 @@ impl Orchestrator {
         self.workspace = Some(workspace);
     }
 
+    pub fn set_message_bus(&mut self, bus: Arc<dyn MessageBus>) {
+        self.message_bus = bus;
+    }
+
+    pub fn set_coordinator(&mut self, coordinator: Arc<dyn MessageCoordinator>) {
+        self.coordinator = coordinator;
+    }
+
+    fn resolve_agent_provider_and_model(&self, agent: &crate::state::Agent) -> (String, String) {
+        let settings = self.state.settings.as_ref();
+        let default_provider = settings
+            .and_then(|v| v.get("provider"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("gemini");
+        let default_model = settings
+            .and_then(|v| v.get("model"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        (
+            agent.provider.as_deref().unwrap_or(default_provider).to_string(),
+            agent.model.as_deref().unwrap_or(default_model).to_string(),
+        )
+    }
+
     pub fn engine_for_agent(&self, agent: &crate::state::Agent) -> Arc<dyn InferenceEngine> {
         if agent.provider.is_none() && agent.model.is_none() && agent.temperature.is_none() {
             return Arc::clone(&self.inference);
@@ -172,19 +227,136 @@ impl Orchestrator {
         }))
     }
 
-    /// Queues an operator message to be appended to an agent's prompt on its next turn.
-    pub async fn queue_message(&mut self, agent_id: &str, message: String) -> Result<(), String> {
-        let target_id = agent_id.replace("agent:", "");
-        if let Some(agent) = self.state.agents.iter().find(|a| a.id == target_id).cloned() {
+    /// Appends a message directly into an agent's pending inbox (used by the coordinator
+    /// and internal tool feedback).
+    async fn deliver_to_agent_inbox(&mut self, agent_id: &str, message: String) -> Result<(), String> {
+        let target_id = normalize_agent_id(agent_id);
+        if let Some(agent) = self.state.agents.iter().find(|a| normalize_agent_id(&a.id) == target_id).cloned() {
             let mut updated_agent = agent.clone();
             let mut pending = updated_agent.pending_messages.unwrap_or_default();
             pending.push(message);
             updated_agent.pending_messages = Some(pending);
-            self.state.update_agent(agent_id, updated_agent).await?;
+            self.state.update_agent(&agent.id, updated_agent).await?;
             Ok(())
         } else {
-            Err("Agent not found".to_string())
+            Err(format!("Agent '{}' not found", target_id))
         }
+    }
+
+    /// Enqueues a message onto the pluggable `MessageBus` and persists it to SurrealDB.
+    /// Any agent (or the human operator) can address any other agent without hierarchy restrictions.
+    pub async fn send_agent_message(
+        &mut self,
+        from_agent_id: &str,
+        to_agent_id: &str,
+        content: String,
+        channel: Option<String>,
+        thread_id: Option<String>,
+    ) -> Result<AgentMessage, String> {
+        let target_norm = normalize_agent_id(to_agent_id);
+        if target_norm != "broadcast" && target_norm != "all" {
+            let exists = self
+                .state
+                .agents
+                .iter()
+                .any(|a| normalize_agent_id(&a.id) == target_norm);
+            if !exists {
+                return Err(format!("Agent '{}' not found", target_norm));
+            }
+        }
+
+        let mut msg = AgentMessage::new(from_agent_id, target_norm, content)
+            .with_company_id(self.state.company_id.clone())
+            .with_thread_id(thread_id);
+        if let Some(ch) = channel {
+            if !ch.trim().is_empty() {
+                msg = msg.with_channel(ch);
+            }
+        }
+
+        let enqueued = self.message_bus.enqueue(msg).await?;
+        self.state.add_message(enqueued.clone()).await?;
+        Ok(enqueued)
+    }
+
+    /// Invokes the configured `MessageCoordinator` to read queued messages from the `MessageBus`
+    /// and route them into target worker agents' inboxes.
+    pub async fn dispatch_queued_messages(&mut self) -> Result<usize, String> {
+        let deliveries = self
+            .coordinator
+            .dispatch_pending(self.message_bus.as_ref(), &self.state.agents)
+            .await?;
+        let now = chrono::Utc::now().timestamp();
+        let count = deliveries.len();
+
+        for delivery in deliveries {
+            self.deliver_to_agent_inbox(&delivery.to_agent_id, delivery.formatted_prompt)
+                .await?;
+            self.active_message_ids
+                .entry(delivery.to_agent_id.clone())
+                .or_default()
+                .push(delivery.message_id.clone());
+            let _ = self
+                .state
+                .update_message_status(&delivery.message_id, MessageStatus::Dispatched, now)
+                .await;
+        }
+
+        Ok(count)
+    }
+
+    /// Lists persisted/queued messages matching the provided filter.
+    pub async fn get_messages(&self, filter: MessageFilter) -> Result<Vec<AgentMessage>, String> {
+        self.message_bus.list_messages(&filter).await
+    }
+
+    /// Computes company-wide token usage, estimated USD cost, and message queue observability stats.
+    pub async fn get_cost_summary(&self) -> Result<CostSummary, String> {
+        let messages = self.message_bus.list_messages(&MessageFilter::default()).await?;
+        let mut summary = CostSummary {
+            total_messages: messages.len(),
+            ..Default::default()
+        };
+
+        for msg in &messages {
+            match MessageStatus::parse(&msg.status) {
+                Some(MessageStatus::Queued) => summary.queued_messages += 1,
+                Some(MessageStatus::Dispatched) => summary.dispatched_messages += 1,
+                Some(MessageStatus::Delivered) => summary.delivered_messages += 1,
+                Some(MessageStatus::Completed) => summary.completed_messages += 1,
+                Some(MessageStatus::Failed) => summary.failed_messages += 1,
+                None => {}
+            }
+        }
+
+        for agent in &self.state.agents {
+            let tel = agent.telemetry.clone().unwrap_or_default();
+            summary.total_prompt_tokens += tel.prompt_tokens;
+            summary.total_completion_tokens += tel.completion_tokens;
+            summary.total_tokens += tel.total_tokens;
+            summary.total_turns += tel.turns_taken;
+            summary.total_estimated_cost_usd += tel.estimated_cost_usd;
+            summary.by_agent.push(AgentCostBreakdown {
+                agent_id: normalize_agent_id(&agent.id),
+                agent_name: agent.name.clone(),
+                role: agent.role.clone(),
+                prompt_tokens: tel.prompt_tokens,
+                completion_tokens: tel.completion_tokens,
+                total_tokens: tel.total_tokens,
+                turns_taken: tel.turns_taken,
+                estimated_cost_usd: tel.estimated_cost_usd,
+                last_active_at: tel.last_active_at,
+            });
+        }
+
+        Ok(summary)
+    }
+
+    /// Queues an operator message onto the message bus to be dispatched to an agent on the next cycle.
+    pub async fn queue_message(&mut self, agent_id: &str, message: String) -> Result<(), String> {
+        self.send_agent_message("operator", agent_id, message, None, None)
+            .await
+            .map(|_| ())
     }
 
     pub async fn poll_active_batch_jobs(&mut self) {
@@ -241,12 +413,12 @@ impl Orchestrator {
                             "BATCH JOB NOTIFICATION: Your batch job {} has COMPLETED. {} Completed items: {}/{}. Output ready.",
                             job.id, results_summary, job.completed_requests, job.total_requests
                         );
-                        let _ = self.queue_message(&job.requesting_agent_id, notif).await;
+                        let _ = self.send_agent_message("system", &job.requesting_agent_id, notif, None, None).await;
                     } else if status == "failed" || status == "expired" || status == "cancelled" {
                         job.completed_at = Some(chrono::Utc::now().timestamp());
                         println!("❌ Batch job {} {}", job.id, status);
                         let notif = format!("BATCH JOB NOTIFICATION: Your batch job {} ended with status: {}.", job.id, status);
-                        let _ = self.queue_message(&job.requesting_agent_id, notif).await;
+                        let _ = self.send_agent_message("system", &job.requesting_agent_id, notif, None, None).await;
                     }
 
                     let _ = self.state.update_batch_job(job).await;
@@ -279,8 +451,9 @@ impl Orchestrator {
         if !root_admin_tools().iter().any(|tool| tool.name == call.name) {
             return None;
         }
-        let is_root = self.state.agents.iter().any(|agent| agent.id == agent_id && agent.parent_id.is_none());
-        if !is_root && call.name != "read_shared_file" && call.name != "write_shared_file" {
+        let agent_norm = normalize_agent_id(agent_id);
+        let is_root = self.state.agents.iter().any(|agent| normalize_agent_id(&agent.id) == agent_norm && agent.parent_id.is_none());
+        if !is_root && call.name != "read_shared_file" && call.name != "write_shared_file" && call.name != "send_message" {
             return Some(Err("Root administration tools are restricted to the root agent".to_string()));
         }
 
@@ -374,10 +547,16 @@ impl Orchestrator {
             "send_message" => {
                 let target_id = call.args["agent_id"].as_str().ok_or_else(|| "agent_id is required".to_string());
                 let message = call.args["message"].as_str().ok_or_else(|| "message is required".to_string());
+                let channel = call.args.get("channel").and_then(|v| v.as_str()).map(str::to_string);
+                let thread_id = call.args.get("thread_id").and_then(|v| v.as_str()).map(str::to_string);
                 let res = match (target_id, message) {
                     (Ok(target), Ok(msg)) => {
-                        let final_msg = format!("Message from root agent {}: {}", agent_id, msg);
-                        self.queue_message(target, final_msg).await.map(|_| format!("Message successfully sent to {}. They will process it on their next turn.", target))
+                        self.send_agent_message(agent_id, target, msg.to_string(), channel, thread_id)
+                            .await
+                            .map(|enqueued| format!(
+                                "Message {} queued for {}. The coordinator will dispatch it on the next cycle.",
+                                enqueued.id, enqueued.to_agent_id
+                            ))
                     }
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 };
@@ -504,11 +683,18 @@ impl Orchestrator {
         // Poll any active Doubleword batch jobs and inject completions
         self.poll_active_batch_jobs().await;
 
+        // Coordinator reads queued messages from the MessageBus and routes them to worker inboxes
+        if let Err(e) = self.dispatch_queued_messages().await {
+            println!("Coordinator dispatch warning: {}", e);
+        }
+
         println!("Orchestrator staging work to inference queue...");
         let queue = InferenceQueue::new(Arc::clone(&self.inference), self.rate_limit.clone());
         
         let agents = self.state.agents.clone();
         let mut requests = Vec::new();
+        let cycle_start_ms = chrono::Utc::now().timestamp_millis();
+        let cycle_start_sec = chrono::Utc::now().timestamp();
 
         for agent in &agents {
             println!("Staging work for agent: {} ({})", agent.name, agent.role);
@@ -559,6 +745,10 @@ impl Orchestrator {
                         company_id: None,
                     });
                 }
+            }
+            // Every agent gets unrestricted agent-to-agent messaging via the message bus
+            if !defined_tools.iter().any(|defined| defined.name == "send_message") {
+                defined_tools.push(send_message_tool());
             }
             if agent.parent_id.is_none() {
                 for tool in root_admin_tools() {
@@ -639,7 +829,23 @@ impl Orchestrator {
                 continue;
             }
 
+            // Mark dispatched messages for this agent as Delivered (task started)
+            let agent_norm = normalize_agent_id(&agent.id);
+            if let Some(msg_ids) = self.active_message_ids.get(&agent_norm).cloned() {
+                for msg_id in msg_ids {
+                    let _ = self.message_bus.update_status(&msg_id, MessageStatus::Delivered, cycle_start_sec).await;
+                    let _ = self.state.update_message_status(&msg_id, MessageStatus::Delivered, cycle_start_sec).await;
+                }
+            }
+
             let mut final_system_prompt = agent.system_prompt.clone();
+
+            // Inject company org chart as initial context (ownership & directory, not a messaging restriction)
+            let org_chart = build_org_chart_context(&agents, &agent.id);
+            if !org_chart.is_empty() {
+                final_system_prompt.push_str("\n\n");
+                final_system_prompt.push_str(&org_chart);
+            }
             
             final_system_prompt.push_str("\n\n=== Tool Usage & Anti-Loop Rules ===\nInspection tools (such as 'inspect_company', 'read_agent_memory', 'read_shared_file', and 'read_memory') cannot be called repeatedly without an intervening action call. You may inspect company state or read a memory/shared file once, but you must take a concrete action (e.g. 'send_message', 'write_shared_file', 'create_agent', 'create_tool', or another action tool) before calling the same inspection tool again. Repeat inspections without an intervening action will be rejected.");
 
@@ -679,20 +885,57 @@ impl Orchestrator {
         println!("-----------------------------\n");
 
         let mut errors = Vec::new();
+        let cycle_end_ms = chrono::Utc::now().timestamp_millis();
+        let cycle_end_sec = chrono::Utc::now().timestamp();
+        let duration_ms = (cycle_end_ms - cycle_start_ms).max(0) as u64;
+        let custom_pricing = self.state.settings.as_ref().and_then(|s| s.get("modelPricing")).cloned();
 
         for (agent_id, response) in responses {
+            let agent_norm = normalize_agent_id(&agent_id);
+            let completed_msg_ids = self.active_message_ids.remove(&agent_norm).unwrap_or_default();
+
             match response {
                 Ok(res) => {
-                    // Update telemetry
+                    // Update telemetry and estimate USD cost
+                    let mut turn_usage: Option<TurnCostRecord> = None;
                     if let Some(agent) = self.state.agents.iter().find(|a| a.id == agent_id).cloned() {
+                        let (provider, model) = self.resolve_agent_provider_and_model(&agent);
+                        let cost = estimate_cost_usd(
+                            &provider,
+                            &model,
+                            res.stats.prompt_tokens,
+                            res.stats.completion_tokens,
+                            custom_pricing.as_ref(),
+                        );
+                        turn_usage = Some(TurnCostRecord {
+                            provider,
+                            model,
+                            prompt_tokens: res.stats.prompt_tokens,
+                            completion_tokens: res.stats.completion_tokens,
+                            total_tokens: res.stats.total_tokens,
+                            estimated_cost_usd: cost,
+                            duration_ms,
+                        });
+
                         let mut updated_agent = agent.clone();
                         let mut tel = updated_agent.telemetry.unwrap_or_default();
                         tel.prompt_tokens += res.stats.prompt_tokens;
                         tel.completion_tokens += res.stats.completion_tokens;
                         tel.total_tokens += res.stats.total_tokens;
                         tel.turns_taken += 1;
+                        tel.estimated_cost_usd += cost;
+                        tel.last_active_at = Some(cycle_end_sec);
                         updated_agent.telemetry = Some(tel);
                         let _ = self.state.update_agent(&agent_id, updated_agent).await;
+                    }
+
+                    for msg_id in completed_msg_ids {
+                        let _ = self.message_bus.update_status(&msg_id, MessageStatus::Completed, cycle_end_sec).await;
+                        let _ = self.state.update_message_status(&msg_id, MessageStatus::Completed, cycle_end_sec).await;
+                        if let Some(ref usage) = turn_usage {
+                            let _ = self.message_bus.attach_usage(&msg_id, usage.clone()).await;
+                            let _ = self.state.attach_message_usage(&msg_id, usage.clone()).await;
+                        }
                     }
 
                     match &res.result {
@@ -707,7 +950,7 @@ impl Orchestrator {
                                 println!("Agent {} called tool: {}", agent_id, call.name);
                                 if let Some(result) = self.execute_root_admin_tool(&agent_id, call).await {
                                     let message = result.unwrap_or_else(|error| format!("Tool {} failed: {}", call.name, error));
-                                    let _ = self.queue_message(&agent_id, message).await;
+                                    let _ = self.deliver_to_agent_inbox(&agent_id, message).await;
                                 } else if call.name == "read_file" || call.name == "read_project_file" {
                                     let path = call.args["path"].as_str().unwrap_or_default();
                                     let tracker = self.inspection_trackers.entry(agent_id.clone()).or_default();
@@ -733,7 +976,7 @@ impl Orchestrator {
                                             }
                                         }
                                     };
-                                    let _ = self.queue_message(&agent_id, msg).await;
+                                    let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                 } else if call.name == "write_file" || call.name == "write_project_file" {
                                     let path = call.args["path"].as_str().unwrap_or_default();
                                     let content = call.args["content"].as_str().unwrap_or_default();
@@ -758,7 +1001,7 @@ impl Orchestrator {
                                             Err(e) => format!("Failed to write file to memory: {}", e),
                                         }
                                     };
-                                    let _ = self.queue_message(&agent_id, msg).await;
+                                    let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                 } else if call.name == "list_files" || call.name == "list_directory" || call.name == "list_dir" {
                                     let path = call.args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
                                     let msg = if let Some(ref ws) = self.workspace {
@@ -769,7 +1012,7 @@ impl Orchestrator {
                                     } else {
                                         "No workspace provider configured.".to_string()
                                     };
-                                    let _ = self.queue_message(&agent_id, msg).await;
+                                    let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                 } else if call.name == "create_sub_project" {
                                     let title = call.args["title"].as_str().unwrap_or_default().to_string();
                                     let description = call.args["description"].as_str().unwrap_or_default().to_string();
@@ -806,7 +1049,7 @@ impl Orchestrator {
                                             Err(e) => format!("Failed to read memory file: {}", e)
                                         }
                                     };
-                                    let _ = self.queue_message(&agent_id, msg).await;
+                                    let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                 } else if call.name == "telegram_notify" {
                                     let message = call.args["message"].as_str().unwrap_or_default();
                                     
@@ -838,11 +1081,11 @@ impl Orchestrator {
                                             },
                                             Err(e) => format!("Failed to send telegram notification: {}", e)
                                         };
-                                        let _ = self.queue_message(&agent_id, msg).await;
+                                        let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                     }
                                     #[cfg(target_arch = "wasm32")]
                                     {
-                                        let _ = self.queue_message(&agent_id, "Telegram notifications are not supported in WASM sandbox.".to_string()).await;
+                                        let _ = self.deliver_to_agent_inbox(&agent_id, "Telegram notifications are not supported in WASM sandbox.".to_string()).await;
                                     }
                                 } else if call.name.starts_with("github_") {
                                     #[cfg(not(target_arch = "wasm32"))]
@@ -856,7 +1099,7 @@ impl Orchestrator {
                                                         Ok(content) => format!("File {} content:\n{}", path, content),
                                                         Err(e) => format!("Failed to read file: {}", e)
                                                     };
-                                                    let _ = self.queue_message(&agent_id, msg).await;
+                                                    let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                                 } else if call.name == "github_write_file" {
                                                     let path = call.args["path"].as_str().unwrap_or_default();
                                                     let content = call.args["content"].as_str().unwrap_or_default();
@@ -868,7 +1111,7 @@ impl Orchestrator {
                                                         },
                                                         Err(e) => format!("Failed to write file: {}", e)
                                                     };
-                                                    let _ = self.queue_message(&agent_id, msg).await;
+                                                    let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                                 } else if call.name == "github_comment_issue" {
                                                     let issue_id = call.args["issue_id"].as_str().unwrap_or_default();
                                                     let comment = call.args["comment"].as_str().unwrap_or_default();
@@ -879,20 +1122,20 @@ impl Orchestrator {
                                                         },
                                                         Err(e) => format!("Failed to comment: {}", e)
                                                     };
-                                                    let _ = self.queue_message(&agent_id, msg).await;
+                                                    let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                                 } else {
-                                                    let _ = self.queue_message(&agent_id, format!("Unknown GitHub tool: {}", call.name)).await;
+                                                    let _ = self.deliver_to_agent_inbox(&agent_id, format!("Unknown GitHub tool: {}", call.name)).await;
                                                 }
                                             } else {
-                                                let _ = self.queue_message(&agent_id, "Failed to initialize GitHub provider.".to_string()).await;
+                                                let _ = self.deliver_to_agent_inbox(&agent_id, "Failed to initialize GitHub provider.".to_string()).await;
                                             }
                                         } else {
-                                            let _ = self.queue_message(&agent_id, "No GitHub repository configured for this company.".to_string()).await;
+                                            let _ = self.deliver_to_agent_inbox(&agent_id, "No GitHub repository configured for this company.".to_string()).await;
                                         }
                                     }
                                     #[cfg(target_arch = "wasm32")]
                                     {
-                                        let _ = self.queue_message(&agent_id, "GitHub tools are not supported in the WASM sandbox environment.".to_string()).await;
+                                        let _ = self.deliver_to_agent_inbox(&agent_id, "GitHub tools are not supported in the WASM sandbox environment.".to_string()).await;
                                     }
                                 } else if call.name == "submit_batch_job" {
                                     let items_val = call.args.get("items")
@@ -965,30 +1208,30 @@ impl Orchestrator {
                                                             let _ = self.state.add_batch_job(job).await;
                                                             self.reset_inspection_tracker(&agent_id);
                                                             let msg = format!("Successfully submitted batch job {} with {} items to Doubleword. Status: validating.", batch_id, total_count);
-                                                            let _ = self.queue_message(&agent_id, msg).await;
+                                                            let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                                         }
                                                         Err(e) => {
-                                                            let _ = self.queue_message(&agent_id, format!("Failed to create batch job: {}", e)).await;
+                                                            let _ = self.deliver_to_agent_inbox(&agent_id, format!("Failed to create batch job: {}", e)).await;
                                                         }
                                                     }
                                                 }
                                                 Err(e) => {
-                                                    let _ = self.queue_message(&agent_id, format!("Failed to upload batch JSONL file: {}", e)).await;
+                                                    let _ = self.deliver_to_agent_inbox(&agent_id, format!("Failed to upload batch JSONL file: {}", e)).await;
                                                 }
                                             }
                                         }
                                         _ => {
                                             println!("Agent {} submit_batch_job rejected args: {}", agent_id, call.args);
-                                            let _ = self.queue_message(&agent_id, format!("submit_batch_job requires non-empty 'items' array, received: {}", call.args)).await;
+                                            let _ = self.deliver_to_agent_inbox(&agent_id, format!("submit_batch_job requires non-empty 'items' array, received: {}", call.args)).await;
                                         }
                                     }
                                 } else if call.name == "check_batch_status" {
                                     let batch_id = call.args.get("batch_id").and_then(|v| v.as_str()).unwrap_or_default();
                                     if let Some(job) = self.state.batch_jobs.iter().find(|j| j.id == batch_id) {
                                         let msg = format!("Batch job {}: status={}, completed={}/{}", job.id, job.status, job.completed_requests, job.total_requests);
-                                        let _ = self.queue_message(&agent_id, msg).await;
+                                        let _ = self.deliver_to_agent_inbox(&agent_id, msg).await;
                                     } else {
-                                        let _ = self.queue_message(&agent_id, format!("Batch job {} not found", batch_id)).await;
+                                        let _ = self.deliver_to_agent_inbox(&agent_id, format!("Batch job {} not found", batch_id)).await;
                                     }
                                 } else {
                                     if let Some(ref executor) = self.tool_executor {
@@ -997,7 +1240,7 @@ impl Orchestrator {
                                         match executor.execute(&agent_id, call).await {
                                             Ok(res) => {
                                                 println!("✅ Custom tool {} executed (took {:.2}s)", call.name, tool_start.elapsed().as_secs_f64());
-                                                let _ = self.queue_message(&agent_id, res).await;
+                                                let _ = self.deliver_to_agent_inbox(&agent_id, res).await;
                                             },
                                             Err(e) => println!("❌ Custom tool {} failed (took {:.2}s): {}", call.name, tool_start.elapsed().as_secs_f64(), e),
                                         }
@@ -1011,6 +1254,10 @@ impl Orchestrator {
                 }
                 Err(e) => {
                     println!("Inference Error for Agent {}: {}", agent_id, e);
+                    for msg_id in completed_msg_ids {
+                        let _ = self.message_bus.update_status(&msg_id, MessageStatus::Failed, cycle_end_sec).await;
+                        let _ = self.state.update_message_status(&msg_id, MessageStatus::Failed, cycle_end_sec).await;
+                    }
                     self.agent_contexts.entry(agent_id.clone()).or_default().push_turn("operator", format!("System Error during your last generation attempt: {}. Please try again.", e));
                     errors.push(e.clone());
                 }
@@ -1331,5 +1578,176 @@ mod tests {
         assert_eq!(child_read.unwrap(), "{\"genre\": \"ARPG\"}");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn non_root_agent_can_message_any_peer_across_tree() {
+        let mut orchestrator = orchestrator().await;
+        orchestrator.state.add_agent(agent("eng_lead", Some("root"))).await.unwrap();
+        orchestrator.state.add_agent(agent("frontend", Some("eng_lead"))).await.unwrap();
+        orchestrator.state.add_agent(agent("designer", Some("root"))).await.unwrap();
+
+        // Leaf IC ("frontend") sends directly to peer in another branch ("designer")
+        let res = orchestrator
+            .execute_root_admin_tool(
+                "frontend",
+                &call(
+                    "send_message",
+                    json!({
+                        "agent_id": "designer",
+                        "message": "Can you share the updated button specs?",
+                        "thread_id": "ui-buttons"
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(res.is_ok(), "Non-root agent must be able to message any colleague");
+
+        // Verify persisted in both message bus and SurrealDB state as queued
+        let queued = orchestrator
+            .get_messages(MessageFilter {
+                from_agent_id: Some("frontend".to_string()),
+                to_agent_id: Some("designer".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].status, "queued");
+        assert_eq!(queued[0].thread_id.as_deref(), Some("ui-buttons"));
+
+        // Coordinator dispatches queued message into designer's inbox
+        let dispatched_count = orchestrator.dispatch_queued_messages().await.unwrap();
+        assert_eq!(dispatched_count, 1);
+
+        let designer = orchestrator.state.agents.iter().find(|a| a.id == "designer").unwrap();
+        let pending = designer.pending_messages.as_ref().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].contains("Can you share the updated button specs?"));
+        assert!(pending[0].contains("[thread: ui-buttons]"));
+    }
+
+    struct PromptCapturingEngine {
+        captured_prompts: Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>,
+    }
+
+    #[async_trait]
+    impl InferenceEngine for PromptCapturingEngine {
+        async fn generate_response(
+            &self,
+            system_prompt: &str,
+            _user_prompt: &str,
+            tools: Vec<crate::inference::Tool>,
+        ) -> Result<InferenceResponse, String> {
+            self.captured_prompts.lock().unwrap().push((
+                system_prompt.to_string(),
+                tools.into_iter().map(|t| t.name).collect(),
+            ));
+            Ok(InferenceResponse {
+                result: InferenceResult::Text("acknowledged".to_string()),
+                stats: InferenceStats {
+                    prompt_tokens: 1_000,
+                    completion_tokens: 500,
+                    total_tokens: 1_500,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn org_chart_context_send_message_tool_and_cost_tracking_work_end_to_end() {
+        let mut orchestrator = orchestrator().await;
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        orchestrator.set_inference(Box::new(PromptCapturingEngine {
+            captured_prompts: Arc::clone(&captured),
+        }));
+
+        // Queue operator message to non-root child
+        orchestrator.queue_message("child", "Kick off sprint".to_string()).await.unwrap();
+        orchestrator.run().await.unwrap();
+
+        // 1. Verify org chart and send_message tool were provided to the non-root child
+        let prompts = captured.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].0.contains("Company Organization & Agent Directory"));
+        assert!(prompts[0].0.contains("root"));
+        assert!(prompts[0].0.contains("[YOU]"));
+        assert!(prompts[0].1.contains(&"send_message".to_string()));
+
+        // 2. Verify message lifecycle timestamps & attached cost record
+        let messages = orchestrator.get_messages(MessageFilter::default()).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].status, "completed");
+        assert!(messages[0].dispatched_at.is_some());
+        assert!(messages[0].started_at.is_some());
+        assert!(messages[0].completed_at.is_some());
+        let usage = messages[0].usage.as_ref().expect("usage should be attached");
+        assert_eq!(usage.total_tokens, 1_500);
+        assert!(usage.estimated_cost_usd > 0.0);
+
+        // 3. Verify company cost summary reflects completed message and agent spend
+        let summary = orchestrator.get_cost_summary().await.unwrap();
+        assert_eq!(summary.total_messages, 1);
+        assert_eq!(summary.completed_messages, 1);
+        assert_eq!(summary.total_tokens, 1_500);
+        assert!(summary.total_estimated_cost_usd > 0.0);
+    }
+
+    /// Demonstrates plugging in an external channel adapter (e.g., Slack) behind `MessageBus`.
+    struct MockSlackChannelBus {
+        channel_name: String,
+        inner: InMemoryMessageBus,
+    }
+
+    #[async_trait]
+    impl MessageBus for MockSlackChannelBus {
+        async fn enqueue(&self, mut message: AgentMessage) -> Result<AgentMessage, String> {
+            message.channel = self.channel_name.clone();
+            message.metadata = Some(json!({ "slack_channel": self.channel_name }));
+            self.inner.enqueue(message).await
+        }
+        async fn poll_queued(&self, channel: Option<&str>) -> Result<Vec<AgentMessage>, String> {
+            self.inner.poll_queued(channel.or(Some(self.channel_name.as_str()))).await
+        }
+        async fn update_status(&self, message_id: &str, status: MessageStatus, timestamp: i64) -> Result<(), String> {
+            self.inner.update_status(message_id, status, timestamp).await
+        }
+        async fn attach_usage(&self, message_id: &str, usage: TurnCostRecord) -> Result<(), String> {
+            self.inner.attach_usage(message_id, usage).await
+        }
+        async fn list_messages(&self, filter: &MessageFilter) -> Result<Vec<AgentMessage>, String> {
+            self.inner.list_messages(filter).await
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_message_bus_adapter_integrates_with_coordinator() {
+        let mut orchestrator = orchestrator().await;
+        let slack_bus = Arc::new(MockSlackChannelBus {
+            channel_name: "#agent-ops".to_string(),
+            inner: InMemoryMessageBus::new(),
+        });
+        orchestrator.set_message_bus(slack_bus);
+
+        let enqueued = orchestrator
+            .send_agent_message("child", "root", "Build passed!".to_string(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(enqueued.channel, "#agent-ops");
+        assert_eq!(enqueued.metadata.unwrap()["slack_channel"], "#agent-ops");
+
+        let count = orchestrator.dispatch_queued_messages().await.unwrap();
+        assert_eq!(count, 1);
+
+        let msgs = orchestrator
+            .get_messages(MessageFilter {
+                channel: Some("#agent-ops".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].status, "dispatched");
     }
 }
