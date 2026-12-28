@@ -23,20 +23,41 @@ impl OrchestratorWasm {
     #[wasm_bindgen]
     pub async fn init() -> Result<OrchestratorWasm, JsValue> {
         console_error_panic_hook::set_once();
-        
-        // Initialize state using IndxDb
-        let state = CompanyState::init("indxdb://actualised_core", None, None).await
+
+        let state = CompanyState::init("mem://", None, None).await
             .map_err(|e| JsValue::from_str(&format!("State Init Error: {}", e)))?;
-        let mut state = state;
-        seed_default_company(&mut state).await
-            .map_err(|e| JsValue::from_str(&format!("Default company seed error: {}", e)))?;
-            
         let memory = MemoryManager::new("/mock/memory/path")
             .map_err(|e| JsValue::from_str(&format!("Memory Init Error: {}", e)))?;
-            
+
         Ok(OrchestratorWasm {
             inner: Orchestrator::new(state, memory)
         })
+    }
+
+    #[wasm_bindgen]
+    pub fn from_snapshot(snapshot_json: &str) -> Result<OrchestratorWasm, JsValue> {
+        console_error_panic_hook::set_once();
+        let state = CompanyState::from_json(snapshot_json)
+            .map_err(|e| JsValue::from_str(&format!("Snapshot Parse Error: {}", e)))?;
+        let memory = MemoryManager::new("/mock/memory/path")
+            .map_err(|e| JsValue::from_str(&format!("Memory Init Error: {}", e)))?;
+        Ok(OrchestratorWasm {
+            inner: Orchestrator::new(state, memory)
+        })
+    }
+
+    #[wasm_bindgen]
+    pub fn export_snapshot(&self) -> Result<String, JsValue> {
+        self.inner.state.to_json()
+            .map_err(|e| JsValue::from_str(&format!("Snapshot Export Error: {}", e)))
+    }
+
+    #[wasm_bindgen]
+    pub fn import_snapshot(&mut self, snapshot_json: &str) -> Result<(), JsValue> {
+        let state = CompanyState::from_json(snapshot_json)
+            .map_err(|e| JsValue::from_str(&format!("Snapshot Import Error: {}", e)))?;
+        self.inner.state = state;
+        Ok(())
     }
 
     #[wasm_bindgen]

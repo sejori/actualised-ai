@@ -1,9 +1,6 @@
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_arch = "wasm32"))]
-use surrealdb_types::SurrealValue;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(SurrealValue))]
 pub struct BatchJobRecord {
     pub id: String,
     pub company_id: Option<String>,

@@ -1,11 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use async_trait::async_trait;
-#[cfg(not(target_arch = "wasm32"))]
-use surrealdb_types::SurrealValue;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(SurrealValue))]
 pub struct Tool {
     pub name: String,
     pub description: String,
