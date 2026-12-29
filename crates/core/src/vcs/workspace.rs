@@ -88,6 +88,129 @@ pub trait WorkspaceProvider {
     }
 }
 
+/// Default binary/encoded extensions guarded from raw LLM text reads.
+pub const DEFAULT_BINARY_EXTENSIONS: &[&str] = &[
+    ".glb", ".gltf", ".pck", ".b64", ".png", ".jpg", ".jpeg", ".webp",
+    ".mp4", ".webm", ".wav", ".mp3", ".ogg", ".wasm", ".zip", ".bin", ".exe", ".dll", ".so",
+];
+
+/// Default maximum character count returned by `GuardedWorkspaceProvider::read_file`.
+pub const DEFAULT_MAX_READ_CHARS: usize = 24_000;
+
+/// Optional domain-specific sanitizer/compactor applied to non-binary text reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ContentSanitizer = std::sync::Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+pub type ContentSanitizer = std::rc::Rc<dyn Fn(&str, &str) -> String>;
+
+/// Generic context-protection wrapper around any `WorkspaceProvider`.
+///
+/// Prevents binary/encoded assets from polluting LLM context windows, applies an optional
+/// domain sanitizer (such as scene-file compaction), and truncates oversized text reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct GuardedWorkspaceProvider {
+    inner: std::sync::Arc<dyn WorkspaceProvider>,
+    binary_extensions: Vec<String>,
+    max_read_chars: usize,
+    sanitizer: Option<ContentSanitizer>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GuardedWorkspaceProvider {
+    pub fn new(inner: std::sync::Arc<dyn WorkspaceProvider>) -> Self {
+        Self {
+            inner,
+            binary_extensions: DEFAULT_BINARY_EXTENSIONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            max_read_chars: DEFAULT_MAX_READ_CHARS,
+            sanitizer: None,
+        }
+    }
+
+    pub fn with_max_read_chars(mut self, max_read_chars: usize) -> Self {
+        self.max_read_chars = max_read_chars;
+        self
+    }
+
+    pub fn with_binary_extensions<I, S>(mut self, extensions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.binary_extensions = extensions
+            .into_iter()
+            .map(|s| s.as_ref().trim().to_lowercase())
+            .collect();
+        self
+    }
+
+    pub fn with_sanitizer(mut self, sanitizer: ContentSanitizer) -> Self {
+        self.sanitizer = Some(sanitizer);
+        self
+    }
+
+    fn is_binary_path(&self, canonical_path: &str) -> bool {
+        let lower = canonical_path.to_lowercase();
+        self.binary_extensions.iter().any(|ext| lower.ends_with(ext))
+    }
+
+    fn sanitize_and_cap(&self, canonical_path: &str, raw: &str) -> String {
+        let processed = if let Some(ref s) = self.sanitizer {
+            s(canonical_path, raw)
+        } else {
+            raw.to_string()
+        };
+        if self.max_read_chars > 0 && processed.chars().count() > self.max_read_chars {
+            let mut out: String = processed.chars().take(self.max_read_chars).collect();
+            out.push_str(&format!(
+                "\n... [truncated to {} chars by GuardedWorkspaceProvider]",
+                self.max_read_chars
+            ));
+            out
+        } else {
+            processed
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait]
+impl WorkspaceProvider for GuardedWorkspaceProvider {
+    async fn read_file(&self, agent_id: &str, path: &str) -> Result<String, VcsError> {
+        let clean = normalize_canonical_path(path);
+        if self.is_binary_path(&clean) {
+            return Ok(format!(
+                "Binary/encoded asset '{}' cannot be read as text. Reference its path directly or use an asset listing tool.",
+                clean
+            ));
+        }
+        let raw = self.inner.read_file(agent_id, path).await?;
+        Ok(self.sanitize_and_cap(&clean, &raw))
+    }
+
+    async fn write_file(
+        &self,
+        agent_id: &str,
+        path: &str,
+        content: &str,
+        commit_message: Option<&str>,
+    ) -> Result<(), VcsError> {
+        self.inner
+            .write_file(agent_id, path, content, commit_message)
+            .await
+    }
+
+    async fn list_directory(&self, agent_id: &str, path: &str) -> Result<Vec<String>, VcsError> {
+        self.inner.list_directory(agent_id, path).await
+    }
+
+    async fn file_exists(&self, agent_id: &str, path: &str) -> bool {
+        self.inner.file_exists(agent_id, path).await
+    }
+}
+
 /// Local Git-backed workspace provider wrapping `DagGitCoordinator`.
 ///
 /// Features:
@@ -493,6 +616,37 @@ mod tests {
         assert!(provider.file_exists("agent", "./scenes/level.tscn").await);
         assert!(!provider.file_exists("agent", "res://scenes/missing.tscn").await);
         assert!(!provider.file_exists("agent", "../escape.txt").await);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn test_guarded_workspace_provider_blocks_binary_and_caps_text() {
+        let temp_dir = std::env::temp_dir().join(format!("actualised_guard_test_{}", uuid::Uuid::new_v4().simple()));
+        let inner = Arc::new(LocalGitWorkspaceProvider::new_in_repo(&temp_dir).unwrap());
+        inner.write_file("agent", "specs/long.txt", &"x".repeat(200), None).await.unwrap();
+        inner.write_file("agent", "assets/hero.glb.b64", "AAAA", None).await.unwrap();
+        inner.write_file("agent", "scenes/demo.tscn", "RAW_SCENE", None).await.unwrap();
+
+        let guarded = GuardedWorkspaceProvider::new(inner)
+            .with_max_read_chars(40)
+            .with_sanitizer(Arc::new(|path, raw| {
+                if path.ends_with(".tscn") {
+                    format!("COMPACTED:{}", raw)
+                } else {
+                    raw.to_string()
+                }
+            }));
+
+        let bin_msg = guarded.read_file("agent", "res://assets/hero.glb.b64").await.unwrap();
+        assert!(bin_msg.contains("Binary/encoded asset"));
+
+        let long_msg = guarded.read_file("agent", "specs/long.txt").await.unwrap();
+        assert!(long_msg.contains("truncated to 40 chars"));
+
+        let scene_msg = guarded.read_file("agent", "res://scenes/demo.tscn").await.unwrap();
+        assert_eq!(scene_msg, "COMPACTED:RAW_SCENE");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
