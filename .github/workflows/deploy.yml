@@ -46,7 +46,7 @@ jobs:
           wasm-pack build --target web --out-dir ../../packages/web-ui/src/wasm
 
       - name: Setup Web UI Dependencies
-        run: pnpm install
+        run: pnpm install --no-frozen-lockfile
 
       - name: Build Web UI
         run: |

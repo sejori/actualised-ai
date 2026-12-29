@@ -434,12 +434,14 @@ fn anthropic_request_body(model: &str, system_prompt: &str, user_prompt: &str, t
 impl InferenceEngine for AnthropicInferenceEngine {
     async fn generate_response(&self, system_prompt: &str, user_prompt: &str, tools: Vec<Tool>) -> Result<InferenceResponse, String> {
         let body = anthropic_request_body(&self.model, system_prompt, user_prompt, tools);
+        #[allow(unused_mut)]
         let mut builder = reqwest::Client::builder();
         #[cfg(not(target_arch = "wasm32"))]
         {
             builder = builder.timeout(std::time::Duration::from_secs(self.timeout_secs));
         }
-        let request = builder.build().map_err(|e| format!("Failed to build client: {}", e))?
+        #[allow(unused_mut)]
+        let mut request = builder.build().map_err(|e| format!("Failed to build client: {}", e))?
             .post("https://api.anthropic.com/v1/messages")
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01")
