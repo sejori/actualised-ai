@@ -65,3 +65,22 @@ jobs:
 
     - name: Run SDK Tests
       run: pnpm --filter @actualised-ai/sdk test
+
+  wasm-check:
+    name: WASM Target Check
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Rust (wasm32)
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: wasm32-check
+
+    - name: Check core-wasm compiles for wasm32
+      run: cargo check --manifest-path crates/core-wasm/Cargo.toml --target wasm32-unknown-unknown

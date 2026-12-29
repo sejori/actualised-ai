@@ -36,7 +36,7 @@ jobs:
 
   build-native:
     needs: release-please
-    if: ${{ needs.release-please.outputs.releases_created == 'true' || needs.release-please.outputs.sdk_released == 'true' || inputs.force_publish_sdk == true }}
+    if: ${{ needs.release-please.outputs.sdk_released == 'true' || inputs.force_publish_sdk == true }}
     strategy:
       matrix:
         include:
@@ -147,7 +147,7 @@ jobs:
 
   publish-crate:
     needs: release-please
-    if: ${{ needs.release-please.outputs.releases_created == 'true' || needs.release-please.outputs.core_released == 'true' || inputs.force_publish_crate == true }}
+    if: ${{ needs.release-please.outputs.core_released == 'true' || inputs.force_publish_crate == true }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
