@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.6](https://github.com/sejori/actualised-ai/compare/actualised-core-v0.1.5...actualised-core-v0.1.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci,wasm:** fix wasm32 build, pnpm lockfile installs, and release-please publish triggers ([#43](https://github.com/sejori/actualised-ai/issues/43)) ([6f191e1](https://github.com/sejori/actualised-ai/commit/6f191e1643df14c081f69334cf6d04d3d9cd5c32))
+
 ## [0.1.5](https://github.com/sejori/actualised-ai/compare/actualised-core-v0.1.4...actualised-core-v0.1.5) (2026-12-29)
 
 
