@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/sejori/actualised-ai/compare/actualised-core-v0.1.4...actualised-core-v0.1.5) (2026-12-29)
+
+
+### Features
+
+* **core:** add GuardedWorkspaceProvider and QualityGateRegistry release primitives ([#41](https://github.com/sejori/actualised-ai/issues/41)) ([7b0ee8a](https://github.com/sejori/actualised-ai/commit/7b0ee8abd4851b814fba43b01938ec8bc628fc8b))
+
 ## [0.1.4](https://github.com/sejori/actualised-ai/compare/actualised-core-v0.1.3...actualised-core-v0.1.4) (2026-12-28)
 
 
